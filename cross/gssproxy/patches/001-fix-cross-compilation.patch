@@ -1,0 +1,27 @@
+diff --git a/external/dinglibs.m4 b/external/dinglibs.m4
+--- a/external/dinglibs.m4
++++ b/external/dinglibs.m4
+@@ -139,9 +139,9 @@
+     if (ret != 0)
+         ret = 1;
+
+     return ret;
+ }
+ ]])]
+-,, [AC_MSG_ERROR(["ini_config library must support extended INI_MS_DETECT. See: https://pagure.io/SSSD/ding-libs/pull-request/3172"])])
++,, [AC_MSG_ERROR(["ini_config library must support extended INI_MS_DETECT."])], AC_MSG_WARN(["Cross Compiling. Make sure your ini_config library supports extended INI_MS_DETECT"]))
+
+ ])
+diff --git a/external/docbook.m4 b/external/docbook.m4
+--- a/external/docbook.m4
++++ b/external/docbook.m4
+@@ -22,8 +22,8 @@
+ dnl Checks if the XML catalog given by FILE exists and
+ dnl if a particular URI appears in the XML catalog
+ AC_DEFUN([CHECK_STYLESHEET],
+ [
+-  AC_CHECK_FILE($1, [], [AC_MSG_ERROR([could not find XML catalog])])
++  if ! test -e $1; then AC_MSG_ERROR([could not find XML catalog]); fi
+
+   AC_MSG_CHECKING([for ifelse([$3],,[$2],[$3]) in XML catalog])
+   if AC_RUN_LOG([$XMLCATALOG --noout "$1" "$2" >&2]); then
