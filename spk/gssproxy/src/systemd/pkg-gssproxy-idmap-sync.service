@@ -1,0 +1,17 @@
+[Unit]
+Description=Synchronize DSM NFS ID mappings into the GSSProxy Kerberos profile
+After=local-fs.target
+
+ConditionPathExists=/etc/idmapd.conf
+ConditionPathExists=/etc/nfs/krb5.conf
+ConditionPathExists=/var/packages/gssproxy/target/sbin/gssproxy-sync-idmap
+
+[Service]
+Type=oneshot
+UMask=0022
+
+# Allow DSM's GUI writer to finish an atomic or multi-step update before parsing.
+ExecStartPre=/bin/sleep 1
+ExecStart=/var/packages/gssproxy/target/sbin/gssproxy-sync-idmap sync-restart
+
+Slice=gssproxy.slice

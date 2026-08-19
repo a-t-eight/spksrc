@@ -1,0 +1,794 @@
+#!/bin/sh
+
+set -eu
+
+PACKAGE_ID='gssproxy'
+PACKAGE_USER="sc-${PACKAGE_ID}"
+PACKAGE_ROOT="/var/packages/${PACKAGE_ID}"
+PACKAGE_TARGET="${PACKAGE_ROOT}/target"
+PACKAGE_ETC="${PACKAGE_ROOT}/etc"
+PACKAGE_VAR="${PACKAGE_ROOT}/var"
+
+DAEMON="${PACKAGE_TARGET}/sbin/gssproxy"
+ROOTCTL_SOURCE="${PACKAGE_TARGET}/sbin/gssproxy-rootctl"
+PREPARE_STATE="${PACKAGE_TARGET}/sbin/gssproxy-prepare-state"
+WAIT_HELPER="${PACKAGE_TARGET}/sbin/wait-for-kernel-gssproxy"
+SYNC_IDMAP="${PACKAGE_TARGET}/sbin/gssproxy-sync-idmap"
+
+DEFAULT_ROOT="${PACKAGE_TARGET}/share/gssproxy/defaults"
+DEFAULT_MAIN_CONF="${DEFAULT_ROOT}/gssproxy.conf"
+DEFAULT_NFS_CONF="${DEFAULT_ROOT}/24-nfs-server.conf"
+
+TEMPLATE_ROOT="${PACKAGE_TARGET}/share/gssproxy/systemd"
+UNIT_TEMPLATE="${TEMPLATE_ROOT}/pkg-gssproxy.service"
+NFS_DROPIN_TEMPLATE="${TEMPLATE_ROOT}/nfs-server.service.d/90-gssproxy.conf"
+RPC_DROPIN_TEMPLATE="${TEMPLATE_ROOT}/rpc-svcgssd.service.d/90-gssproxy.conf"
+IDMAP_PATH_TEMPLATE="${TEMPLATE_ROOT}/pkg-gssproxy-idmap.path"
+IDMAP_SYNC_TEMPLATE="${TEMPLATE_ROOT}/pkg-gssproxy-idmap-sync.service"
+PACKAGE_VERSION_FILE="${PACKAGE_TARGET}/share/gssproxy/PACKAGE_VERSION"
+
+ACTIVE_CONF_ROOT="${PACKAGE_ETC}/gssproxy"
+ACTIVE_CONF_DIR="${ACTIVE_CONF_ROOT}/conf.d"
+ACTIVE_MAIN_CONF="${ACTIVE_CONF_ROOT}/gssproxy.conf"
+ACTIVE_NFS_CONF="${ACTIVE_CONF_DIR}/24-nfs-server.conf"
+
+STATE_ROOT='/var/lib/gssproxy'
+RCACHE_LINK="${STATE_ROOT}/rcache"
+RCACHE_TARGET="${PACKAGE_VAR}/rcache"
+INTEGRATION_VERSION="${STATE_ROOT}/integration-version"
+UPGRADE_PENDING="${STATE_ROOT}/upgrade-pending"
+IDMAP_CONFIG="${PACKAGE_VAR}/krb5-idmap.conf"
+
+UNIT_NAME='pkg-gssproxy.service'
+NFS_UNIT='nfs-server.service'
+LEGACY_UNIT='rpc-svcgssd.service'
+IDMAP_PATH_UNIT='pkg-gssproxy-idmap.path'
+IDMAP_SYNC_UNIT='pkg-gssproxy-idmap-sync.service'
+
+UNIT_DEST="/etc/systemd/system/${UNIT_NAME}"
+NFS_DROPIN_DIR='/etc/systemd/system/nfs-server.service.d'
+NFS_DROPIN_DEST="${NFS_DROPIN_DIR}/90-gssproxy.conf"
+RPC_DROPIN_DIR='/etc/systemd/system/rpc-svcgssd.service.d'
+RPC_DROPIN_DEST="${RPC_DROPIN_DIR}/90-gssproxy.conf"
+IDMAP_PATH_DEST="/etc/systemd/system/${IDMAP_PATH_UNIT}"
+IDMAP_SYNC_DEST="/etc/systemd/system/${IDMAP_SYNC_UNIT}"
+
+READY_FILE='/run/gssproxy-nfsd.ready'
+KERNEL_STATE_FILE='/proc/net/rpc/use-gss-proxy'
+KERNEL_SOCKET='/run/gssproxy.sock'
+DEFAULT_SOCKET='/run/gssproxy-default.sock'
+PID_FILE='/run/gssproxy.pid'
+
+BOOTSTRAP_DEST='/usr/local/sbin/gssproxy-rootctl'
+
+SYSTEMCTL="$(command -v systemctl 2>/dev/null || true)"
+
+
+log()
+{
+    printf '%s\n' "$*"
+}
+
+
+warn()
+{
+    printf 'WARNING: %s\n' "$*" >&2
+}
+
+
+fail()
+{
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+
+usage()
+{
+    cat <<'EOF'
+Usage: gssproxy-rootctl COMMAND
+
+Commands:
+  apply             Install or refresh privileged DSM/NFS integration,
+                    restart NFS, and verify gssproxy mode.
+  prepare-upgrade   Stop NFS/gssproxy safely and restore package ownership
+                    before installing a newer SPK.
+  remove            Remove privileged integration and restore DSM's legacy
+                    NFS service behaviour. Does not delete package data.
+  sync-idmap        Regenerate the package Kerberos auth_to_local mapping
+                    from DSM /etc/idmapd.conf and restart NFS only if changed.
+  status            Report integration health. Returns 0 when healthy,
+                    otherwise 3.
+  help              Show this help.
+
+All mutating commands interrupt NFS service and must be run as root.
+EOF
+}
+
+
+require_root()
+{
+    if [ "$(id -u)" -ne 0 ]; then
+        fail 'this command must be run as root'
+    fi
+}
+
+
+
+
+require_trusted_controller()
+{
+    controller="$(readlink -f "$0" 2>/dev/null || true)"
+
+    if [ -z "${controller}" ] || [ ! -f "${controller}" ]; then
+        fail 'could not resolve the root controller path'
+    fi
+
+    owner_uid="$(stat -c %u "${controller}")"
+    mode="$(stat -c %a "${controller}")"
+
+    if [ "${owner_uid}" -ne 0 ]; then
+        fail "controller is not root-owned: ${controller}; bootstrap it with: install -o root -g root -m 0755 ${ROOTCTL_SOURCE} ${BOOTSTRAP_DEST}"
+    fi
+
+    case "${mode}" in
+        500|550|555|700|750|755)
+            ;;
+        *)
+            fail "controller has an unsafe mode ${mode}: ${controller}"
+            ;;
+    esac
+}
+
+require_systemctl()
+{
+    if [ -z "${SYSTEMCTL}" ]; then
+        fail 'systemctl was not found'
+    fi
+}
+
+
+require_file()
+{
+    if [ ! -f "$1" ]; then
+        fail "required file is missing: $1"
+    fi
+}
+
+
+require_executable()
+{
+    if [ ! -x "$1" ]; then
+        fail "required executable is missing or not executable: $1"
+    fi
+}
+
+
+is_trusted_executable()
+{
+    executable="$1"
+
+    if [ ! -x "${executable}" ]; then
+        return 1
+    fi
+
+    owner_uid="$(stat -c %u "${executable}" 2>/dev/null || true)"
+    mode="$(stat -c %a "${executable}" 2>/dev/null || true)"
+
+    if [ "${owner_uid}" != '0' ]; then
+        return 1
+    fi
+
+    case "${mode}" in
+        500|550|555|700|750|755)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+
+resolve_directory()
+{
+    path="$1"
+
+    if [ ! -d "${path}" ]; then
+        fail "required directory is missing: ${path}"
+    fi
+
+    resolved="$(readlink -f "${path}" 2>/dev/null || true)"
+
+    if [ -z "${resolved}" ] || [ ! -d "${resolved}" ]; then
+        fail "could not resolve directory: ${path}"
+    fi
+
+    printf '%s\n' "${resolved}"
+}
+
+
+is_active()
+{
+    "${SYSTEMCTL}" is-active "$1" >/dev/null 2>&1
+}
+
+
+unit_state()
+{
+    "${SYSTEMCTL}" is-active "$1" 2>/dev/null || true
+}
+
+
+kernel_mode()
+{
+    cat "${KERNEL_STATE_FILE}" 2>/dev/null || true
+}
+
+
+package_version()
+{
+    if [ -f "${PACKAGE_VERSION_FILE}" ]; then
+        sed -n '1p' "${PACKAGE_VERSION_FILE}"
+    else
+        printf 'unknown\n'
+    fi
+}
+
+
+validate_payload()
+{
+    resolve_directory "${PACKAGE_TARGET}" >/dev/null
+    resolve_directory "${PACKAGE_ETC}" >/dev/null
+    resolve_directory "${PACKAGE_VAR}" >/dev/null
+
+    require_executable "${DAEMON}"
+    require_executable "${ROOTCTL_SOURCE}"
+    require_executable "${PREPARE_STATE}"
+    require_executable "${WAIT_HELPER}"
+    require_executable "${SYNC_IDMAP}"
+
+    require_file "${DEFAULT_MAIN_CONF}"
+    require_file "${DEFAULT_NFS_CONF}"
+    require_file "${UNIT_TEMPLATE}"
+    require_file "${NFS_DROPIN_TEMPLATE}"
+    require_file "${RPC_DROPIN_TEMPLATE}"
+    require_file "${IDMAP_PATH_TEMPLATE}"
+    require_file "${IDMAP_SYNC_TEMPLATE}"
+}
+
+
+install_default()
+{
+    source_file="$1"
+    target_file="$2"
+
+    if [ ! -e "${target_file}" ]; then
+        install -o root -g root -m 0644 "${source_file}" "${target_file}"
+        log "Installed default configuration: ${target_file}"
+        return
+    fi
+
+    if cmp -s "${source_file}" "${target_file}"; then
+        return
+    fi
+
+    if [ ! -e "${target_file}.new" ] || ! cmp -s "${source_file}" "${target_file}.new"; then
+        install -o root -g root -m 0644 "${source_file}" "${target_file}.new"
+    fi
+
+    warn "active configuration differs from the packaged default: ${target_file}"
+    warn "review the candidate update: ${target_file}.new"
+}
+
+
+prepare_configuration()
+{
+    install -d -o root -g root -m 0755 "${ACTIVE_CONF_ROOT}" "${ACTIVE_CONF_DIR}"
+
+    install_default "${DEFAULT_MAIN_CONF}" "${ACTIVE_MAIN_CONF}"
+    install_default "${DEFAULT_NFS_CONF}" "${ACTIVE_NFS_CONF}"
+
+    chown -R root:root "${ACTIVE_CONF_ROOT}"
+    find "${ACTIVE_CONF_ROOT}" -type d -exec chmod 0755 '{}' \;
+    find "${ACTIVE_CONF_ROOT}" -type f -exec chmod 0644 '{}' \;
+}
+
+
+secure_package_payload()
+{
+    target_real="$(resolve_directory "${PACKAGE_TARGET}")"
+    var_real="$(resolve_directory "${PACKAGE_VAR}")"
+
+    case "${target_real}" in
+        /|/usr|/usr/local|/var|/var/packages)
+            fail "refusing to secure unexpected target path: ${target_real}"
+            ;;
+    esac
+
+    log "Securing package payload as root-owned: ${target_real}"
+
+    chown -R root:root "${target_real}"
+    find "${target_real}" -type d -exec chmod 0755 '{}' \;
+    find "${target_real}" -type f -exec chmod 0644 '{}' \;
+
+    if [ -d "${target_real}/sbin" ]; then
+        find "${target_real}/sbin" -type f -exec chmod 0755 '{}' \;
+    fi
+
+    if [ -d "${target_real}/bin" ]; then
+        find "${target_real}/bin" -type f -exec chmod 0755 '{}' \;
+    fi
+
+    chown root:root "${var_real}"
+    chmod 0755 "${var_real}"
+}
+
+
+prepare_persistent_state()
+{
+    "${PREPARE_STATE}"
+
+    var_real="$(resolve_directory "${PACKAGE_VAR}")"
+
+    chown root:root "${var_real}" "${RCACHE_TARGET}"
+    chmod 0755 "${var_real}"
+    chmod 0700 "${RCACHE_TARGET}"
+}
+
+
+sync_idmap_config()
+{
+    "${SYNC_IDMAP}" sync
+
+    if ! "${SYNC_IDMAP}" check >/dev/null; then
+        fail 'generated Kerberos ID mapping configuration did not validate'
+    fi
+}
+
+
+install_integration_files()
+{
+    install -d -o root -g root -m 0755 "${NFS_DROPIN_DIR}" "${RPC_DROPIN_DIR}"
+
+    install -o root -g root -m 0644 "${UNIT_TEMPLATE}" "${UNIT_DEST}"
+    install -o root -g root -m 0644 "${NFS_DROPIN_TEMPLATE}" "${NFS_DROPIN_DEST}"
+    install -o root -g root -m 0644 "${RPC_DROPIN_TEMPLATE}" "${RPC_DROPIN_DEST}"
+    install -o root -g root -m 0644 "${IDMAP_PATH_TEMPLATE}" "${IDMAP_PATH_DEST}"
+    install -o root -g root -m 0644 "${IDMAP_SYNC_TEMPLATE}" "${IDMAP_SYNC_DEST}"
+}
+
+
+remove_integration_files()
+{
+    rm -f \
+        "${UNIT_DEST}" \
+        "${NFS_DROPIN_DEST}" \
+        "${RPC_DROPIN_DEST}" \
+        "${IDMAP_PATH_DEST}" \
+        "${IDMAP_SYNC_DEST}"
+
+    rmdir "${NFS_DROPIN_DIR}" 2>/dev/null || true
+    rmdir "${RPC_DROPIN_DIR}" 2>/dev/null || true
+}
+
+
+cleanup_runtime()
+{
+    rm -f "${KERNEL_SOCKET}" "${DEFAULT_SOCKET}" "${PID_FILE}" "${READY_FILE}"
+}
+
+
+remove_manual_poc()
+{
+    poc_present=0
+
+    for path in \
+        /etc/systemd/system/gssproxy-poc.service \
+        /etc/systemd/system/nfs-server.service.d/10-gssproxy-poc.conf \
+        /etc/systemd/system/rpc-svcgssd.service.d/10-gssproxy-poc.conf
+    do
+        if [ -e "${path}" ] || [ -L "${path}" ]; then
+            poc_present=1
+        fi
+    done
+
+    if [ "${poc_present}" -eq 0 ]; then
+        return
+    fi
+
+    log 'Removing the previously tested manual gssproxy PoC units'
+
+    "${SYSTEMCTL}" disable --now gssproxy-poc.service >/dev/null 2>&1 || true
+
+    rm -f \
+        /etc/systemd/system/gssproxy-poc.service \
+        /etc/systemd/system/nfs-server.service.d/10-gssproxy-poc.conf \
+        /etc/systemd/system/rpc-svcgssd.service.d/10-gssproxy-poc.conf
+}
+
+
+stop_nfs_stack()
+{
+    "${SYSTEMCTL}" stop "${NFS_UNIT}" >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" stop "${IDMAP_PATH_UNIT}" >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" stop "${IDMAP_SYNC_UNIT}" >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" stop "${UNIT_NAME}" >/dev/null 2>&1 || true
+    "${SYSTEMCTL}" stop "${LEGACY_UNIT}" >/dev/null 2>&1 || true
+}
+
+
+write_integration_version()
+{
+    version="$(package_version)"
+    tmp_file="${INTEGRATION_VERSION}.new.$$"
+
+    install -d -o root -g root -m 0755 "${STATE_ROOT}"
+
+    printf '%s\n' "${version}" > "${tmp_file}"
+    chown root:root "${tmp_file}"
+    chmod 0644 "${tmp_file}"
+    mv -f "${tmp_file}" "${INTEGRATION_VERSION}"
+
+    rm -f "${UPGRADE_PENDING}"
+}
+
+
+refresh_bootstrap_copy()
+{
+    install -d -o root -g root -m 0755 "$(dirname "${BOOTSTRAP_DEST}")"
+
+    tmp_file="${BOOTSTRAP_DEST}.new.$$"
+    install -o root -g root -m 0755 "${ROOTCTL_SOURCE}" "${tmp_file}"
+    mv -f "${tmp_file}" "${BOOTSTRAP_DEST}"
+}
+
+
+restore_package_ownership()
+{
+    if ! id "${PACKAGE_USER}" >/dev/null 2>&1; then
+        warn "package account does not exist; ownership was not restored: ${PACKAGE_USER}"
+        return
+    fi
+
+    package_group="$(id -gn "${PACKAGE_USER}")"
+
+    for path in "${PACKAGE_TARGET}" "${PACKAGE_ETC}" "${PACKAGE_VAR}"
+    do
+        if [ -d "${path}" ]; then
+            resolved="$(readlink -f "${path}" 2>/dev/null || true)"
+
+            if [ -n "${resolved}" ] && [ -d "${resolved}" ]; then
+                chown -R "${PACKAGE_USER}:${package_group}" "${resolved}"
+            fi
+        fi
+    done
+
+    log "Restored DSM package ownership to ${PACKAGE_USER}:${package_group}"
+}
+
+
+remove_state_compatibility()
+{
+    if [ -L "${RCACHE_LINK}" ]; then
+        current_target="$(readlink "${RCACHE_LINK}")"
+
+        if [ "${current_target}" = "${RCACHE_TARGET}" ]; then
+            rm -f "${RCACHE_LINK}"
+        else
+            warn "leaving unexpected replay-cache symlink untouched: ${RCACHE_LINK} -> ${current_target}"
+        fi
+    fi
+
+    rm -f "${INTEGRATION_VERSION}" "${UPGRADE_PENDING}" "${READY_FILE}"
+    rmdir "${STATE_ROOT}" 2>/dev/null || true
+}
+
+
+print_diagnostics()
+{
+    printf '\n=== SERVICES ===\n' >&2
+    "${SYSTEMCTL}" status \
+        "${UNIT_NAME}" \
+        "${IDMAP_PATH_UNIT}" \
+        "${IDMAP_SYNC_UNIT}" \
+        "${LEGACY_UNIT}" \
+        "${NFS_UNIT}" \
+        --no-pager -l >&2 || true
+
+    printf '\n=== KERNEL MODE ===\n' >&2
+    printf '%s\n' "$(kernel_mode)" >&2
+
+    printf '\n=== RUNTIME OBJECTS ===\n' >&2
+    ls -la "${KERNEL_SOCKET}" "${DEFAULT_SOCKET}" "${READY_FILE}" >&2 2>&1 || true
+}
+
+
+verify_integration()
+{
+    healthy=1
+
+    if ! is_active "${UNIT_NAME}"; then
+        warn "${UNIT_NAME} is not active"
+        healthy=0
+    fi
+
+    if ! is_active "${NFS_UNIT}"; then
+        warn "${NFS_UNIT} is not active"
+        healthy=0
+    fi
+
+    if is_active "${LEGACY_UNIT}"; then
+        warn "legacy ${LEGACY_UNIT} is unexpectedly active"
+        healthy=0
+    fi
+
+    if ! is_active "${IDMAP_PATH_UNIT}"; then
+        warn "${IDMAP_PATH_UNIT} is not active"
+        healthy=0
+    fi
+
+    if [ ! -f "${IDMAP_CONFIG}" ]; then
+        warn "generated Kerberos ID mapping config is missing: ${IDMAP_CONFIG}"
+        healthy=0
+    elif ! is_trusted_executable "${SYNC_IDMAP}"; then
+        warn "ID mapping helper is not yet trusted/root-owned: ${SYNC_IDMAP}"
+        healthy=0
+    elif ! "${SYNC_IDMAP}" check >/dev/null 2>&1; then
+        warn 'generated Kerberos ID mapping config is stale or invalid'
+        healthy=0
+    fi
+
+    if [ "$(kernel_mode)" != '1' ]; then
+        warn 'NFSD did not select gssproxy mode 1'
+        healthy=0
+    fi
+
+    if [ ! -S "${KERNEL_SOCKET}" ]; then
+        warn "kernel gssproxy socket is missing: ${KERNEL_SOCKET}"
+        healthy=0
+    fi
+
+    if [ ! -f "${READY_FILE}" ] || [ "$(cat "${READY_FILE}" 2>/dev/null || true)" != '1' ]; then
+        warn "NFSD readiness marker is missing or invalid: ${READY_FILE}"
+        healthy=0
+    fi
+
+    if [ "${healthy}" -ne 1 ]; then
+        return 1
+    fi
+
+    return 0
+}
+
+
+apply_integration()
+{
+    require_root
+    require_trusted_controller
+    require_systemctl
+    validate_payload
+
+    log 'Applying privileged gssproxy/NFSD integration'
+    log 'NOTICE: NFS service will be interrupted during this operation.'
+
+    stop_nfs_stack
+    remove_manual_poc
+    cleanup_runtime
+
+    prepare_configuration
+    secure_package_payload
+    prepare_persistent_state
+    sync_idmap_config
+    install_integration_files
+    refresh_bootstrap_copy
+
+    "${SYSTEMCTL}" daemon-reload
+
+    if command -v systemd-analyze >/dev/null 2>&1; then
+        systemd-analyze verify \
+            "${UNIT_DEST}" \
+            "${IDMAP_PATH_DEST}" \
+            "${IDMAP_SYNC_DEST}" \
+            >/dev/null 2>&1 \
+            || fail 'systemd unit verification failed'
+    fi
+
+    "${SYSTEMCTL}" reset-failed \
+        "${UNIT_NAME}" \
+        "${IDMAP_PATH_UNIT}" \
+        "${IDMAP_SYNC_UNIT}" \
+        "${LEGACY_UNIT}" \
+        "${NFS_UNIT}" \
+        >/dev/null 2>&1 || true
+
+    if ! "${SYSTEMCTL}" restart "${NFS_UNIT}"; then
+        print_diagnostics
+        fail "failed to restart ${NFS_UNIT} with gssproxy integration"
+    fi
+
+    if ! verify_integration; then
+        print_diagnostics
+        fail 'gssproxy integration verification failed; a reboot may be required if the kernel remained locked to legacy mode'
+    fi
+
+    write_integration_version
+
+    log 'PASS: gssproxy integration is active'
+    log "  package version: $(package_version)"
+    log "  kernel mode:     $(kernel_mode)"
+    log "  replay cache:    $(readlink -f "${RCACHE_LINK}")"
+}
+
+
+prepare_upgrade()
+{
+    require_root
+    require_trusted_controller
+    require_systemctl
+    validate_payload
+
+    log 'Preparing gssproxy for SPK upgrade'
+    log 'NOTICE: NFS service will remain stopped until rootctl apply is run after the upgrade.'
+
+    stop_nfs_stack
+    cleanup_runtime
+
+    install -d -o root -g root -m 0755 "${STATE_ROOT}"
+
+    {
+        printf 'package_version=%s\n' "$(package_version)"
+        printf 'prepared_at=%s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    } > "${UPGRADE_PENDING}"
+
+    chown root:root "${UPGRADE_PENDING}"
+    chmod 0644 "${UPGRADE_PENDING}"
+
+    restore_package_ownership
+
+    log 'PASS: upgrade preparation complete'
+    log 'Install the new SPK, refresh /usr/local/sbin/gssproxy-rootctl, then run: gssproxy-rootctl apply'
+}
+
+
+remove_integration()
+{
+    require_root
+    require_trusted_controller
+    require_systemctl
+
+    log 'Removing privileged gssproxy/NFSD integration'
+    log 'NOTICE: NFS service will be interrupted during this operation.'
+
+    stop_nfs_stack
+    cleanup_runtime
+    remove_integration_files
+    remove_manual_poc
+    remove_state_compatibility
+
+    "${SYSTEMCTL}" daemon-reload
+    "${SYSTEMCTL}" reset-failed \
+        "${UNIT_NAME}" \
+        "${IDMAP_PATH_UNIT}" \
+        "${IDMAP_SYNC_UNIT}" \
+        "${LEGACY_UNIT}" \
+        "${NFS_UNIT}" \
+        >/dev/null 2>&1 || true
+
+    restore_package_ownership
+
+    if ! "${SYSTEMCTL}" start "${NFS_UNIT}"; then
+        warn "DSM NFS did not restart automatically; reboot may be required"
+        print_diagnostics
+        exit 1
+    fi
+
+    log 'PASS: privileged integration removed and DSM NFS restarted'
+    log 'Package configuration and replay-cache data were retained.'
+}
+
+
+sync_idmap_command()
+{
+    require_root
+    require_trusted_controller
+    require_systemctl
+    validate_payload
+
+    if ! is_trusted_executable "${SYNC_IDMAP}"; then
+        fail "ID mapping helper is not root-owned with a safe mode; run rootctl apply first: ${SYNC_IDMAP}"
+    fi
+
+    "${SYNC_IDMAP}" sync-restart
+
+    if ! "${SYNC_IDMAP}" check; then
+        fail 'Kerberos ID mapping configuration remains stale after sync'
+    fi
+
+    log 'PASS: DSM ID mappings are synchronised into the gssproxy Kerberos profile'
+}
+
+
+status_integration()
+{
+    require_root
+    require_systemctl
+
+    version='unknown'
+    integrated='not-applied'
+
+    if [ -d "${PACKAGE_TARGET}" ]; then
+        version="$(package_version)"
+    fi
+
+    if [ -f "${INTEGRATION_VERSION}" ]; then
+        integrated="$(sed -n '1p' "${INTEGRATION_VERSION}")"
+    fi
+
+    printf 'Package version:       %s\n' "${version}"
+    printf 'Integrated version:    %s\n' "${integrated}"
+    printf 'gssproxy service:      %s\n' "$(unit_state "${UNIT_NAME}")"
+    printf 'NFS server:            %s\n' "$(unit_state "${NFS_UNIT}")"
+    printf 'legacy rpc-svcgssd:    %s\n' "$(unit_state "${LEGACY_UNIT}")"
+    printf 'ID mapping watcher:    %s\n' "$(unit_state "${IDMAP_PATH_UNIT}")"
+    printf 'generated krb5 config: %s\n' "$([ -f "${IDMAP_CONFIG}" ] && printf 'present' || printf 'absent')"
+    printf 'kernel mode:           %s\n' "$(kernel_mode)"
+    printf 'ready marker:          %s\n' "$([ -f "${READY_FILE}" ] && cat "${READY_FILE}" || printf 'absent')"
+    printf 'kernel socket:         %s\n' "$([ -S "${KERNEL_SOCKET}" ] && printf 'present' || printf 'absent')"
+
+    if [ -L "${RCACHE_LINK}" ]; then
+        printf 'replay-cache link:     %s -> %s\n' "${RCACHE_LINK}" "$(readlink "${RCACHE_LINK}")"
+        printf 'replay-cache storage:  %s\n' "$(readlink -f "${RCACHE_LINK}")"
+    else
+        printf 'replay-cache link:     absent\n'
+    fi
+
+    if [ -f "${UPGRADE_PENDING}" ]; then
+        printf 'upgrade state:         pending\n'
+    else
+        printf 'upgrade state:         clear\n'
+    fi
+
+    if [ "${version}" != "${integrated}" ]; then
+        warn 'package payload and privileged integration versions differ; run apply'
+        return 3
+    fi
+
+    if verify_integration; then
+        return 0
+    fi
+
+    return 3
+}
+
+
+case "${1:-}" in
+    apply)
+        apply_integration
+        ;;
+
+    prepare-upgrade)
+        prepare_upgrade
+        ;;
+
+    remove)
+        remove_integration
+        ;;
+
+    sync-idmap)
+        sync_idmap_command
+        ;;
+
+    status)
+        status_integration
+        ;;
+
+    help|-h|--help)
+        usage
+        ;;
+
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

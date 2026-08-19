@@ -1,0 +1,500 @@
+#!/bin/sh
+
+set -eu
+
+PACKAGE_ID='gssproxy'
+PACKAGE_ROOT="/var/packages/${PACKAGE_ID}"
+PACKAGE_VAR="${PACKAGE_ROOT}/var"
+
+IDMAP_SOURCE='/etc/idmapd.conf'
+DSM_KRB5_CONFIG='/etc/nfs/krb5.conf'
+GENERATED_CONFIG="${PACKAGE_VAR}/krb5-idmap.conf"
+
+GSSPROXY_UNIT='pkg-gssproxy.service'
+NFS_UNIT='nfs-server.service'
+
+SYSTEMCTL="$(command -v systemctl 2>/dev/null || true)"
+
+CHANGED=0
+WORK_DIR=''
+
+
+log()
+{
+    printf '%s\n' "$*"
+}
+
+
+warn()
+{
+    printf 'WARNING: %s\n' "$*" >&2
+}
+
+
+fail()
+{
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+
+usage()
+{
+    cat <<'EOF'
+Usage: gssproxy-sync-idmap COMMAND
+
+Commands:
+  sync          Generate/update krb5-idmap.conf from /etc/idmapd.conf.
+  sync-restart  Sync and restart the NFS lifecycle only when output changed.
+  check         Return 0 when generated config matches DSM ID mappings,
+                otherwise return 3.
+  show          Print the current generated config.
+  help          Show this help.
+EOF
+}
+
+
+cleanup()
+{
+    if [ -n "${WORK_DIR}" ] && [ -d "${WORK_DIR}" ]; then
+        rm -rf "${WORK_DIR}"
+    fi
+}
+
+
+require_root()
+{
+    if [ "$(id -u)" -ne 0 ]; then
+        fail 'this command must be run as root'
+    fi
+}
+
+
+require_file()
+{
+    if [ ! -f "$1" ]; then
+        fail "required file is missing: $1"
+    fi
+}
+
+
+is_active()
+{
+    if [ -z "${SYSTEMCTL}" ]; then
+        return 1
+    fi
+
+    "${SYSTEMCTL}" is-active --quiet "$1" >/dev/null 2>&1
+}
+
+
+extract_default_realm()
+{
+    awk '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            return value
+        }
+
+        BEGIN {
+            section = ""
+        }
+
+        {
+            line = $0
+            sub(/\r$/, "", line)
+
+            if (line ~ /^[[:space:]]*([#;]|$)/) {
+                next
+            }
+
+            if (line ~ /^[[:space:]]*\[[^]]+\][[:space:]]*$/) {
+                section = line
+                sub(/^[[:space:]]*\[/, "", section)
+                sub(/\][[:space:]]*$/, "", section)
+                section = tolower(trim(section))
+                next
+            }
+
+            if (section != "libdefaults") {
+                next
+            }
+
+            equals = index(line, "=")
+            if (equals == 0) {
+                next
+            }
+
+            key = tolower(trim(substr(line, 1, equals - 1)))
+            value = trim(substr(line, equals + 1))
+            sub(/[[:space:]]+[;#].*$/, "", value)
+            value = trim(value)
+
+            if (key == "default_realm" && value != "") {
+                print value
+                exit
+            }
+        }
+    ' "${DSM_KRB5_CONFIG}"
+}
+
+
+extract_idmap_data()
+{
+    raw_mappings="$1"
+    domain_file="$2"
+
+    awk \
+      -v mappings="${raw_mappings}" \
+      -v domain_output="${domain_file}" '
+        function trim(value) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            return value
+        }
+
+        function unquote(value) {
+            if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) {
+                return substr(value, 2, length(value) - 2)
+            }
+            return value
+        }
+
+        BEGIN {
+            section = ""
+        }
+
+        {
+            line = $0
+            sub(/\r$/, "", line)
+
+            if (line ~ /^[[:space:]]*([#;]|$)/) {
+                next
+            }
+
+            if (line ~ /^[[:space:]]*\[[^]]+\][[:space:]]*$/) {
+                section = line
+                sub(/^[[:space:]]*\[/, "", section)
+                sub(/\][[:space:]]*$/, "", section)
+                section = tolower(trim(section))
+                next
+            }
+
+            equals = index(line, "=")
+            if (equals == 0) {
+                next
+            }
+
+            key = trim(substr(line, 1, equals - 1))
+            value = trim(substr(line, equals + 1))
+
+            sub(/[[:space:]]+[;#].*$/, "", value)
+            value = unquote(trim(value))
+
+            if (section == "general" && tolower(key) == "domain") {
+                if (value != "") {
+                    print value > domain_output
+                }
+                next
+            }
+
+            if (section == "static" && key != "" && value != "") {
+                print key "\t" value > mappings
+            }
+        }
+    ' "${IDMAP_SOURCE}"
+}
+
+
+validate_and_sort_mappings()
+{
+    raw_mappings="$1"
+    sorted_mappings="$2"
+
+    : > "${sorted_mappings}"
+
+    if [ ! -s "${raw_mappings}" ]; then
+        return
+    fi
+
+    tab="$(printf '\t')"
+
+    LC_ALL=C sort \
+      -t "${tab}" \
+      -k1,1 \
+      -k2,2 \
+      "${raw_mappings}" \
+    | awk -F '\t' '
+        BEGIN {
+            failed = 0
+        }
+
+        {
+            if ($1 in local_name && local_name[$1] != $2) {
+                printf "ERROR: conflicting [Static] mappings for %s: %s and %s\n", \
+                       $1, local_name[$1], $2 > "/dev/stderr"
+                failed = 1
+                next
+            }
+
+            local_name[$1] = $2
+
+            key = $1 "\t" $2
+            if (!seen[key]++) {
+                print $1 "\t" $2
+            }
+        }
+
+        END {
+            if (failed) {
+                exit 1
+            }
+        }
+    ' > "${sorted_mappings}"
+
+    while IFS="${tab}" read -r principal local_name
+    do
+        [ -n "${principal}" ] || continue
+
+        if ! printf '%s\n' "${principal}" \
+            | grep -Eq '^[A-Za-z0-9._/-]+@[A-Za-z0-9.-]+$'
+        then
+            fail "unsupported principal syntax in [Static]: ${principal}"
+        fi
+
+        case "${principal}" in
+            *@*@*)
+                fail "principal contains more than one @ separator: ${principal}"
+                ;;
+        esac
+
+        if ! printf '%s\n' "${local_name}" \
+            | grep -Eq '^[A-Za-z0-9._@-]+$'
+        then
+            fail "unsupported local username syntax in [Static]: ${local_name}"
+        fi
+
+        if ! id "${local_name}" >/dev/null 2>&1; then
+            warn "mapped local identity does not currently resolve: ${principal} -> ${local_name}"
+        fi
+    done < "${sorted_mappings}"
+}
+
+
+generate_config()
+{
+    output_file="$1"
+
+    require_file "${IDMAP_SOURCE}"
+    require_file "${DSM_KRB5_CONFIG}"
+
+    install -d -o root -g root -m 0755 "${PACKAGE_VAR}"
+
+    WORK_DIR="${PACKAGE_VAR}/.idmap-sync.$$"
+    rm -rf "${WORK_DIR}"
+    install -d -o root -g root -m 0700 "${WORK_DIR}"
+
+    raw_mappings="${WORK_DIR}/mappings.raw"
+    sorted_mappings="${WORK_DIR}/mappings.sorted"
+    domain_file="${WORK_DIR}/domain"
+
+    : > "${raw_mappings}"
+    : > "${domain_file}"
+
+    extract_idmap_data "${raw_mappings}" "${domain_file}"
+    validate_and_sort_mappings "${raw_mappings}" "${sorted_mappings}"
+
+    default_realm="$(extract_default_realm)"
+
+    if [ -z "${default_realm}" ] && [ -s "${domain_file}" ]; then
+        default_realm="$(sed -n '$p' "${domain_file}")"
+    fi
+
+    if [ -z "${default_realm}" ]; then
+        fail "could not determine a default Kerberos realm from ${DSM_KRB5_CONFIG} or ${IDMAP_SOURCE}"
+    fi
+
+    if ! printf '%s\n' "${default_realm}" \
+        | grep -Eq '^[A-Za-z0-9.-]+$'
+    then
+        fail "unsupported default realm syntax: ${default_realm}"
+    fi
+
+    ldap_domain="$(printf '%s' "${default_realm}" | tr '[:upper:]' '[:lower:]')"
+
+    awk \
+      -F '\t' \
+      -v mapping_realm="${default_realm}" \
+      -v ldap_domain="${ldap_domain}" '
+        function regex_escape(value, result, i, character) {
+            result = ""
+
+            for (i = 1; i <= length(value); i++) {
+                character = substr(value, i, 1)
+
+                if (character == ".") {
+                    result = result "[.]"
+                } else {
+                    result = result character
+                }
+            }
+
+            return result
+        }
+
+        function selector_for(principal_without_realm, components, count, i, selector) {
+            count = split(principal_without_realm, components, "/")
+            selector = "[" count ":"
+
+            for (i = 1; i <= count; i++) {
+                if (i > 1) {
+                    selector = selector "/"
+                }
+                selector = selector "$" i
+            }
+
+            selector = selector "@$0]"
+            return selector
+        }
+
+        BEGIN {
+            print "# Generated by gssproxy-sync-idmap. DO NOT EDIT."
+            print "# Source of truth: /etc/idmapd.conf [Static]"
+            print "# DSM Kerberos base configuration remains /etc/nfs/krb5.conf."
+            print ""
+            print "[realms]"
+            print "    " mapping_realm " = {"
+            mapping_count = 0
+        }
+
+        {
+            principal = $1
+            local_name = $2
+
+            principal_without_realm = principal
+            sub(/@[^@]+$/, "", principal_without_realm)
+
+            print "        auth_to_local = RULE:" \
+                  selector_for(principal_without_realm) \
+                  "(^" regex_escape(principal) "$)s/^.*$/" local_name "/"
+
+            mapping_count++
+        }
+
+        END {
+            if (mapping_count == 0) {
+                print "        # No explicit DSM [Static] mappings were present."
+            }
+
+            print ""
+            print "        # LDAP/NSS fallback for one-component principals in the default realm."
+            print "        auth_to_local = RULE:[1:$1@$0](^.*@" \
+                  regex_escape(mapping_realm) \
+                  "$)s/@" regex_escape(mapping_realm) "$/@" ldap_domain "/"
+            print ""
+            print "        auth_to_local = DEFAULT"
+            print "    }"
+        }
+    ' "${sorted_mappings}" > "${output_file}"
+
+    chown root:root "${output_file}"
+    chmod 0644 "${output_file}"
+}
+
+
+sync_config()
+{
+    temp_config="${PACKAGE_VAR}/.krb5-idmap.conf.new.$$"
+    rm -f "${temp_config}"
+
+    generate_config "${temp_config}"
+
+    if [ -f "${GENERATED_CONFIG}" ] && cmp -s "${temp_config}" "${GENERATED_CONFIG}"; then
+        rm -f "${temp_config}"
+        CHANGED=0
+        log "Kerberos ID mapping config is unchanged: ${GENERATED_CONFIG}"
+        return
+    fi
+
+    mv -f "${temp_config}" "${GENERATED_CONFIG}"
+    chown root:root "${GENERATED_CONFIG}"
+    chmod 0644 "${GENERATED_CONFIG}"
+
+    CHANGED=1
+    log "Updated Kerberos ID mapping config: ${GENERATED_CONFIG}"
+}
+
+
+restart_if_changed()
+{
+    if [ "${CHANGED}" -ne 1 ]; then
+        return
+    fi
+
+    if is_active "${NFS_UNIT}"; then
+        log "Restarting ${NFS_UNIT} to apply updated Kerberos local-name mappings"
+        "${SYSTEMCTL}" restart "${NFS_UNIT}"
+        return
+    fi
+
+    if is_active "${GSSPROXY_UNIT}"; then
+        log "Restarting ${GSSPROXY_UNIT} to apply updated Kerberos local-name mappings"
+        "${SYSTEMCTL}" restart "${GSSPROXY_UNIT}"
+    fi
+}
+
+
+check_config()
+{
+    temp_config="${PACKAGE_VAR}/.krb5-idmap.conf.check.$$"
+    rm -f "${temp_config}"
+
+    generate_config "${temp_config}"
+
+    if [ -f "${GENERATED_CONFIG}" ] && cmp -s "${temp_config}" "${GENERATED_CONFIG}"; then
+        rm -f "${temp_config}"
+        log "PASS: Kerberos ID mapping config matches ${IDMAP_SOURCE}"
+        return 0
+    fi
+
+    rm -f "${temp_config}"
+    warn "Kerberos ID mapping config is missing or stale: ${GENERATED_CONFIG}"
+    return 3
+}
+
+
+trap cleanup EXIT HUP INT TERM
+
+
+case "${1:-}" in
+    sync)
+        require_root
+        sync_config
+        ;;
+
+    sync-restart)
+        require_root
+        sync_config
+        restart_if_changed
+        ;;
+
+    check)
+        require_root
+        check_config
+        ;;
+
+    show)
+        require_file "${GENERATED_CONFIG}"
+        cat "${GENERATED_CONFIG}"
+        ;;
+
+    help|-h|--help)
+        usage
+        ;;
+
+    *)
+        usage >&2
+        exit 2
+        ;;
+esac

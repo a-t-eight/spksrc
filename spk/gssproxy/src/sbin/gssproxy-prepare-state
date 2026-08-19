@@ -1,0 +1,153 @@
+#!/bin/sh
+
+set -eu
+
+PACKAGE_VAR='/var/packages/gssproxy/var'
+
+STATE_ROOT='/var/lib/gssproxy'
+
+RCACHE_TARGET="${PACKAGE_VAR}/rcache"
+RCACHE_LINK="${STATE_ROOT}/rcache"
+
+
+fail()
+{
+  printf 'ERROR: %s\n' \
+    "$*" \
+    >&2
+
+  exit \
+    1
+}
+
+
+if \
+  [ \
+    ! -d "${PACKAGE_VAR}" \
+  ]
+then
+  fail "DSM package var directory is unavailable: ${PACKAGE_VAR}"
+fi
+
+
+if \
+  [ \
+    -L "${STATE_ROOT}" \
+  ]
+then
+  fail "${STATE_ROOT} must be a real directory, not a symlink"
+fi
+
+
+if \
+  [ \
+    -e "${STATE_ROOT}" \
+  ] \
+  && \
+  [ \
+    ! -d "${STATE_ROOT}" \
+  ]
+then
+  fail "${STATE_ROOT} exists but is not a directory"
+fi
+
+
+mkdir \
+  -p \
+  "${STATE_ROOT}" \
+  "${RCACHE_TARGET}"
+
+chown \
+  root:root \
+  "${STATE_ROOT}" \
+  "${RCACHE_TARGET}"
+
+chmod \
+  0755 \
+  "${STATE_ROOT}"
+
+chmod \
+  0700 \
+  "${RCACHE_TARGET}"
+
+
+if \
+  [ \
+    -L "${RCACHE_LINK}" \
+  ]
+then
+  current_target="$(
+    readlink \
+      "${RCACHE_LINK}"
+  )"
+
+  if \
+    [ \
+      "${current_target}" != "${RCACHE_TARGET}" \
+    ]
+  then
+    fail \
+      "${RCACHE_LINK} points to ${current_target}; expected ${RCACHE_TARGET}"
+  fi
+
+elif \
+  [ \
+    -e "${RCACHE_LINK}" \
+  ]
+then
+  if \
+    [ \
+      ! -d "${RCACHE_LINK}" \
+    ]
+  then
+    fail "${RCACHE_LINK} exists but is not a directory"
+  fi
+
+  if \
+    ! rmdir \
+      "${RCACHE_LINK}" \
+      2>/dev/null
+  then
+    fail \
+      "${RCACHE_LINK} is a non-empty real directory; migrate it manually"
+  fi
+
+  ln \
+    -s \
+    "${RCACHE_TARGET}" \
+    "${RCACHE_LINK}"
+
+else
+  ln \
+    -s \
+    "${RCACHE_TARGET}" \
+    "${RCACHE_LINK}"
+fi
+
+
+resolved_target="$(
+  readlink \
+    -f \
+    "${RCACHE_LINK}"
+)"
+
+expected_target="$(
+  readlink \
+    -f \
+    "${RCACHE_TARGET}"
+)"
+
+if \
+  [ \
+    "${resolved_target}" != "${expected_target}" \
+  ]
+then
+  fail "replay-cache compatibility link resolved incorrectly"
+fi
+
+
+printf 'gssproxy replay-cache state prepared:\n'
+printf '  canonical: %s\n' \
+  "${RCACHE_LINK}"
+printf '  storage:   %s\n' \
+  "${resolved_target}"

@@ -1,0 +1,61 @@
+[Unit]
+Description=GSSAPI Proxy for Synology NFSD
+
+After=local-fs.target network.target nfs-module.service
+Before=rpc-svcgssd.service nfs-server.service
+PartOf=nfs-server.service
+
+Wants=pkg-gssproxy-idmap.path
+RequiresMountsFor=/var/packages/gssproxy/var
+
+ConditionPathExists=/var/packages/gssproxy/target/sbin/gssproxy
+ConditionPathExists=/var/packages/gssproxy/target/sbin/gssproxy-sync-idmap
+ConditionPathExists=/var/packages/gssproxy/etc/gssproxy/gssproxy.conf
+ConditionPathExists=/var/packages/gssproxy/etc/gssproxy/conf.d/24-nfs-server.conf
+ConditionPathExists=/etc/idmapd.conf
+ConditionPathExists=/etc/nfs/krb5.conf
+ConditionPathExists=/etc/nfs/krb5.keytab
+
+[Service]
+Type=simple
+
+Environment="KRB5_CONFIG=/var/packages/gssproxy/var/krb5-idmap.conf:/etc/nfs/krb5.conf"
+Environment=KRB5RCACHEDIR=/var/lib/gssproxy/rcache
+
+UMask=0177
+
+ExecStartPre=-/sbin/modprobe auth_rpcgss
+ExecStartPre=-/sbin/modprobe rpcsec_gss_krb5
+
+ExecStartPre=/var/packages/gssproxy/target/sbin/gssproxy-prepare-state
+ExecStartPre=/var/packages/gssproxy/target/sbin/gssproxy-sync-idmap sync
+
+ExecStartPre=-/bin/rm -f /run/gssproxy.sock
+ExecStartPre=-/bin/rm -f /run/gssproxy-default.sock
+ExecStartPre=-/bin/rm -f /run/gssproxy.pid
+ExecStartPre=-/bin/rm -f /run/gssproxy-nfsd.ready
+
+ExecStart=/var/packages/gssproxy/target/sbin/gssproxy \
+    -i \
+    --debug-level=1 \
+    -c /var/packages/gssproxy/etc/gssproxy/gssproxy.conf \
+    -C /var/packages/gssproxy/etc/gssproxy/conf.d \
+    -s /run/gssproxy-default.sock
+
+ExecStartPost=/var/packages/gssproxy/target/sbin/wait-for-kernel-gssproxy
+
+ExecReload=/bin/kill -HUP $MAINPID
+
+ExecStopPost=-/bin/rm -f /run/gssproxy.sock
+ExecStopPost=-/bin/rm -f /run/gssproxy-default.sock
+ExecStopPost=-/bin/rm -f /run/gssproxy.pid
+ExecStopPost=-/bin/rm -f /run/gssproxy-nfsd.ready
+
+Restart=on-failure
+RestartSec=2s
+
+TimeoutStartSec=45s
+TimeoutStopSec=15s
+
+KillSignal=SIGTERM
+Slice=gssproxy.slice
