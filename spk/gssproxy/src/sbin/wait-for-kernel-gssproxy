@@ -1,0 +1,72 @@
+#!/bin/sh
+
+set -eu
+
+READY_FILE='/run/gssproxy-nfsd.ready'
+KERNEL_STATE_FILE='/proc/net/rpc/use-gss-proxy'
+KERNEL_SOCKET='/run/gssproxy.sock'
+
+attempt=0
+maximum_attempts=30
+
+rm \
+  -f \
+  "${READY_FILE}"
+
+while \
+  [ \
+    "${attempt}" \
+    -lt \
+    "${maximum_attempts}" \
+  ]
+do
+  state="$(
+    cat \
+      "${KERNEL_STATE_FILE}" \
+      2>/dev/null \
+      || true
+  )"
+
+  if \
+    [ \
+      -S "${KERNEL_SOCKET}" \
+    ] \
+    && \
+    [ \
+      "${state}" = '1' \
+    ]
+  then
+    printf '1\n' \
+      > "${READY_FILE}"
+
+    chmod \
+      0644 \
+      "${READY_FILE}"
+
+    printf 'gssproxy registered with NFSD: use-gss-proxy=1\n'
+
+    exit \
+      0
+  fi
+
+  attempt="$((attempt + 1))"
+
+  sleep \
+    1
+done
+
+
+printf 'ERROR: gssproxy did not register the NFSD kernel interface\n' \
+  >&2
+
+printf 'Final use-gss-proxy state: %s\n' \
+  "$(
+    cat \
+      "${KERNEL_STATE_FILE}" \
+      2>/dev/null \
+      || printf 'unavailable'
+  )" \
+  >&2
+
+exit \
+  1

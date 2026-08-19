@@ -1,0 +1,215 @@
+#!/bin/sh
+
+set -u
+
+PACKAGE_ROOT='/var/packages/gssproxy'
+
+UNIT='pkg-gssproxy.service'
+NFS_UNIT='nfs-server.service'
+LEGACY_UNIT='rpc-svcgssd.service'
+
+INTEGRATION="${PACKAGE_ROOT}/target/sbin/gssproxy-system-integration"
+
+SYSTEMCTL="$(
+  command \
+    -v \
+    systemctl
+)"
+
+PACKAGE_STATUS="${SYNOPKG_PKG_STATUS:-}"
+
+
+kernel_mode()
+{
+  cat \
+    /proc/net/rpc/use-gss-proxy \
+    2>/dev/null \
+    || true
+}
+
+
+service_active()
+{
+  "${SYSTEMCTL}" \
+    is-active \
+    --quiet \
+    "$1"
+}
+
+
+case "${1:-}" in
+  prestart)
+    test \
+      -x \
+      "${PACKAGE_ROOT}/target/sbin/gssproxy" \
+      || exit 1
+
+    test \
+      -f \
+      "${PACKAGE_ROOT}/etc/gssproxy/gssproxy.conf" \
+      || exit 1
+
+    test \
+      -f \
+      "${PACKAGE_ROOT}/etc/gssproxy/conf.d/24-nfs-server.conf" \
+      || exit 1
+
+    test \
+      -f \
+      /etc/nfs/krb5.conf \
+      || exit 1
+
+    test \
+      -f \
+      /etc/nfs/krb5.keytab \
+      || exit 1
+
+    exit 0
+    ;;
+
+
+  start)
+    "${INTEGRATION}" \
+      install
+
+    "${SYSTEMCTL}" \
+      reset-failed \
+      "${UNIT}" \
+      "${LEGACY_UNIT}" \
+      "${NFS_UNIT}" \
+      2>/dev/null \
+      || true
+
+    if \
+      ! "${SYSTEMCTL}" \
+        restart \
+        "${NFS_UNIT}"
+    then
+      printf 'ERROR: failed to restart %s with gssproxy integration\n' \
+        "${NFS_UNIT}" \
+        >&2
+
+      exit 1
+    fi
+
+    if \
+      ! service_active \
+        "${UNIT}"
+    then
+      printf 'ERROR: %s is not active\n' \
+        "${UNIT}" \
+        >&2
+
+      exit 1
+    fi
+
+    if \
+      [ \
+        "$(kernel_mode)" != '1' \
+      ]
+    then
+      printf 'ERROR: NFSD did not select gssproxy mode\n' \
+        >&2
+
+      exit 1
+    fi
+
+    if \
+      service_active \
+        "${LEGACY_UNIT}"
+    then
+      printf 'ERROR: legacy %s is unexpectedly active\n' \
+        "${LEGACY_UNIT}" \
+        >&2
+
+      exit 1
+    fi
+
+    exit 0
+    ;;
+
+
+  prestop)
+    exit 0
+    ;;
+
+
+  stop)
+    nfs_was_active=0
+
+    if \
+      service_active \
+        "${NFS_UNIT}"
+    then
+      nfs_was_active=1
+    fi
+
+    "${SYSTEMCTL}" \
+      stop \
+      "${NFS_UNIT}" \
+      2>/dev/null \
+      || true
+
+    "${SYSTEMCTL}" \
+      stop \
+      "${UNIT}" \
+      2>/dev/null \
+      || true
+
+    "${INTEGRATION}" \
+      remove
+
+    # Restore DSM's original NFS service behaviour after an explicit Package
+    # Center stop or a package uninstall. Do not restart NFS during an upgrade
+    # or during system shutdown.
+    case "${PACKAGE_STATUS}" in
+      STOP|UNINSTALL)
+        if \
+          [ \
+            "${nfs_was_active}" = '1' \
+          ]
+        then
+          "${SYSTEMCTL}" \
+            start \
+            "${NFS_UNIT}"
+        fi
+        ;;
+
+      *)
+        ;;
+    esac
+
+    exit 0
+    ;;
+
+
+  status)
+    if \
+      service_active \
+        "${UNIT}" \
+      && \
+      service_active \
+        "${NFS_UNIT}" \
+      && \
+      [ \
+        "$(kernel_mode)" = '1' \
+      ] \
+      && \
+      ! service_active \
+        "${LEGACY_UNIT}"
+    then
+      exit 0
+    fi
+
+    exit 3
+    ;;
+
+
+  *)
+    printf 'Usage: %s {prestart|start|prestop|stop|status}\n' \
+      "$0" \
+      >&2
+
+    exit 2
+    ;;
+esac

@@ -1,0 +1,155 @@
+#!/bin/sh
+
+set -eu
+
+PACKAGE_ROOT='/var/packages/gssproxy'
+
+TEMPLATE_ROOT="${PACKAGE_ROOT}/target/share/gssproxy/systemd"
+
+NFS_DROPIN_DIR='/etc/systemd/system/nfs-server.service.d'
+NFS_DROPIN="${NFS_DROPIN_DIR}/90-gssproxy.conf"
+
+RPC_DROPIN_DIR='/etc/systemd/system/rpc-svcgssd.service.d'
+RPC_DROPIN="${RPC_DROPIN_DIR}/90-gssproxy.conf"
+
+STATE_ROOT='/var/lib/gssproxy'
+RCACHE_LINK="${STATE_ROOT}/rcache"
+RCACHE_TARGET="${PACKAGE_ROOT}/var/rcache"
+
+SYSTEMCTL="$(
+  command \
+    -v \
+    systemctl
+)"
+
+
+install_integration()
+{
+  install \
+    -d \
+    -o root \
+    -g root \
+    -m 0755 \
+    "${NFS_DROPIN_DIR}" \
+    "${RPC_DROPIN_DIR}"
+
+  install \
+    -o root \
+    -g root \
+    -m 0644 \
+    "${TEMPLATE_ROOT}/nfs-server.service.d/90-gssproxy.conf" \
+    "${NFS_DROPIN}"
+
+  install \
+    -o root \
+    -g root \
+    -m 0644 \
+    "${TEMPLATE_ROOT}/rpc-svcgssd.service.d/90-gssproxy.conf" \
+    "${RPC_DROPIN}"
+
+  "${SYSTEMCTL}" \
+    daemon-reload
+}
+
+
+remove_state_link()
+{
+  if \
+    [ \
+      -L "${RCACHE_LINK}" \
+    ]
+  then
+    current_target="$(
+      readlink \
+        "${RCACHE_LINK}"
+    )"
+
+    if \
+      [ \
+        "${current_target}" = "${RCACHE_TARGET}" \
+      ]
+    then
+      rm \
+        -f \
+        "${RCACHE_LINK}"
+    fi
+  fi
+
+  rmdir \
+    "${STATE_ROOT}" \
+    2>/dev/null \
+    || true
+}
+
+
+remove_integration()
+{
+  rm \
+    -f \
+    "${NFS_DROPIN}" \
+    "${RPC_DROPIN}" \
+    /run/gssproxy-nfsd.ready
+
+  rmdir \
+    "${NFS_DROPIN_DIR}" \
+    2>/dev/null \
+    || true
+
+  rmdir \
+    "${RPC_DROPIN_DIR}" \
+    2>/dev/null \
+    || true
+
+  remove_state_link
+
+  "${SYSTEMCTL}" \
+    daemon-reload
+}
+
+
+status_integration()
+{
+  test \
+    -f \
+    "${NFS_DROPIN}"
+
+  test \
+    -f \
+    "${RPC_DROPIN}"
+
+  test \
+    -L \
+    "${RCACHE_LINK}"
+
+  test \
+    "$(
+      readlink \
+        "${RCACHE_LINK}"
+    )" \
+    = \
+    "${RCACHE_TARGET}"
+}
+
+
+case "${1:-}" in
+  install)
+    install_integration
+    ;;
+
+  remove)
+    remove_integration
+    ;;
+
+  status)
+    status_integration
+    ;;
+
+  *)
+    printf 'Usage: %s {install|remove|status}\n' \
+      "$0" \
+      >&2
+
+    exit \
+      2
+    ;;
+esac

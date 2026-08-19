@@ -1,0 +1,11 @@
+[Unit]
+Description=Watch DSM NFS ID mapping changes for GSSProxy
+After=pkg-gssproxy.service
+PartOf=pkg-gssproxy.service
+
+ConditionPathExists=/etc/idmapd.conf
+ConditionPathExists=/var/packages/gssproxy/target/sbin/gssproxy-sync-idmap
+
+[Path]
+PathChanged=/etc/idmapd.conf
+Unit=pkg-gssproxy-idmap-sync.service
